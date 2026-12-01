@@ -1,0 +1,686 @@
+import { firebaseConfig } from "./firebase-config.js";
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.4/firebase-app.js";
+import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut } from "https://www.gstatic.com/firebasejs/10.12.4/firebase-auth.js";
+import { getFirestore, doc, getDoc, getDocs, setDoc, updateDoc, collection, query, where, runTransaction, serverTimestamp, Timestamp } from "https://www.gstatic.com/firebasejs/10.12.4/firebase-firestore.js";
+
+const auth = getAuth(initializeApp(firebaseConfig));
+const db = getFirestore();
+const EMAIL_DOMAIN = "akhtari.local";
+const WORKBOOK = [
+  ["Pepsi", "Soft Drink", "345 ml", 100, 78], ["Pond's Face Wash", "Cosmetics", "Face wash", 520, 410],
+  ["Surf Excel", "Laundry Detergent", "1 kg", 620, 570], ["Basmati Rice", "Rice", "Best quality", 380, 330],
+  ["Daal Chana", "Lentils (Daal)", "1 kg; best quality", 300, 260], ["Toothpicks", "Small Items", "100 pieces", 100, 60],
+  ["Cotton Buds", "Small Items", "100 sticks", 130, 90], ["Locks", "Small Items", "Medium size", 300, 220],
+  ["Tomato Sauce", "Sauces", "1 kg", 420, 370], ["Delite Room Spray", "Room Sprays", "300 ml", 260, 220],
+  ["Bona Papa Diaper", "Baby Diapers", "Size XL", 1300, 1200], ["TUX Soft Pack", "Tissues", "550 sheets", 460, 360],
+];
+
+const $ = (s) => document.querySelector(s);
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const money = (n) => Number(n || 0).toLocaleString("en-US", { maximumFractionDigits: 2 }); // international grouping
+const pad = (n) => String(n).padStart(2, "0");
+const ymd = (d = new Date()) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const dmy = (s) => (s ? s.split("-").reverse().join("/") : "");
+
+let me = null;                // signed-in staff profile
+let products = [];            // active catalogue: id, name, category, pack, retail
+let costs = {};               // productId -> cost (Reviewer and Admin only)
+let draft = { lines: [], payment: "Cash" };
+let recordsCache = [];
+let importPreview = [];
+
+const isAdmin = () => me?.role === "admin";
+const isReviewer = () => me?.role === "reviewer" || me?.role === "admin";
+
+const ROUTES = {
+  order:     { label: "New Sales Order", show: () => true,         render: renderOrder },
+  dashboard: { label: "Dashboard",       show: () => isReviewer(), render: renderDashboard },
+  records:   { label: "Sales Records",   show: () => true,         render: renderRecords },
+  products:  { label: "Products",        show: () => isReviewer(), render: renderProducts },
+  users:     { label: "User Management", show: () => isAdmin(),    render: renderUsers },
+};
+const defaultRoute = () => (isReviewer() ? "dashboard" : "order");
+const currentRoute = () => { const r = location.hash.slice(1); return ROUTES[r]?.show() ? r : defaultRoute(); };
+
+function render() {
+  if (!me) return;
+  const r = currentRoute();
+  $("#nav").innerHTML = Object.entries(ROUTES).filter(([, v]) => v.show())
+    .map(([k, v]) => `<a href="#${k}" class="${k === r ? "on" : ""}">${v.label}</a>`).join("");
+  ROUTES[r].render();
+}
+window.addEventListener("hashchange", render);
+
+// ---------- Login ----------
+function showLogin(msg = "") {
+  $("#app").classList.add("hidden");
+  $("#login").classList.remove("hidden");
+  $("#loginMsg").textContent = msg;
+}
+$("#loginForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const user = $("#username").value.trim().toLowerCase();
+  try { await signInWithEmailAndPassword(auth, `${user}@${EMAIL_DOMAIN}`, $("#password").value); }
+  catch { $("#loginMsg").textContent = "Username or password is wrong."; }
+});
+$("#logout").onclick = () => signOut(auth);
+
+onAuthStateChanged(auth, async (user) => {
+  if (!user) return showLogin();
+  const snap = await getDoc(doc(db, "users", user.uid));
+  const p = snap.exists() ? snap.data() : null;
+  const until = p?.blockedUntil?.toDate();
+  if (!p || p.active !== true) { await signOut(auth); return showLogin("This account is not set up or was removed. Ask the admin."); }
+  if (until && until > new Date()) { await signOut(auth); return showLogin(`This account is blocked until ${until.toLocaleDateString("en-GB")}.`); }
+  me = { uid: user.uid, ...p };
+  $("#who").textContent = `${me.name} (${me.initial}), ${me.role}`;
+  await loadCatalogue();
+  $("#login").classList.add("hidden");
+  $("#app").classList.remove("hidden");
+  if (!location.hash) location.hash = defaultRoute();
+  render();
+});
+
+// ---------- Data loading ----------
+async function loadCatalogue() {
+  const snap = await getDocs(collection(db, "products"));
+  products = snap.docs.map((d) => ({ id: d.id, ...d.data() })).filter((p) => p.active !== false)
+    .sort((a, b) => a.name.localeCompare(b.name));
+  await loadCosts();
+}
+async function loadCosts() {
+  costs = {};
+  if (!isReviewer()) return;                 // Entry users never read costs
+  (await getDocs(collection(db, "productCosts"))).forEach((d) => (costs[d.id] = d.data().cost));
+}
+
+// ---------- New Sales Order ----------
+function renderOrder() {
+  const today = ymd();
+  const enteredBy = `${me.initial} (${me.name})`;
+  const preservedPayment = draft.payment || "Cash";
+  $("#view").innerHTML = `
+    <h1>New Sales Order</h1>
+    <section class="card grid3 order-meta">
+      <label>Date<input value="${dmy(today)}" disabled></label>
+      <label>Entered by<input value="${esc(enteredBy)}" disabled></label>
+      <label>Payment
+        <select id="paySel"><option value="Cash" ${preservedPayment === "Cash" ? "selected" : ""}>Cash</option><option value="Bank" ${preservedPayment === "Bank" ? "selected" : ""}>Bank</option></select>
+      </label>
+    </section>
+    <section class="card">
+      <h2>Add product</h2>
+      <div class="addrow">
+        <label class="grow">Product<select id="pSel"><option value="">Select product and pack</option>
+          ${products.map((p) => `<option value="${esc(p.id)}">${esc(p.sku || "No SKU")} · ${esc(p.name)} (${esc(p.pack)})</option>`).join("")}
+        </select></label>
+        <label>Quantity<div class="quantity-control"><button id="qtyMinus" class="btn small" type="button" aria-label="Decrease quantity">−</button><input id="pQty" type="number" min="1" step="1" value="1"><button id="qtyPlus" class="btn small" type="button" aria-label="Increase quantity">+</button></div></label>
+        <div class="fixed"><span class="muted">Fixed price (PKR)</span><strong id="pPrice">0</strong></div>
+        <button id="addLine" class="btn primary" type="button">+ Add</button>
+      </div>
+    </section>
+    <section class="card"><h2>Order lines</h2><div class="tablewrap" id="lines"></div></section>
+    <section class="card grid2">
+      <div><h2>Charges / tax (optional)</h2>
+        <label class="inline"><input type="checkbox" id="chkCharge"> Add charge or tax</label>
+        <div id="chargeBox" class="hidden">
+          <label>Label<input id="chLabel" placeholder="e.g. GST, Delivery"></label>
+          <label>Amount (PKR)<input id="chAmount" type="number" min="0" step="0.01"></label>
+        </div>
+      </div>
+      <div><h2>Totals</h2><div id="totals"></div></div>
+    </section>
+    <div class="actions">
+      <button id="clearOrder" class="btn" type="button">Clear form</button>
+      <button id="saveOrder" class="btn primary" type="button">Save SO</button>
+      <button id="savePrint" class="btn" type="button">Save and print</button>
+    </div>`;
+
+  $("#pSel").onchange = () => { const p = products.find((x) => x.id === $("#pSel").value); $("#pPrice").textContent = money(p?.retail); };
+  $("#addLine").onclick = addLine;
+  $("#qtyMinus").onclick = () => setQuantity(Math.max(1, Number($("#pQty").value || 1) - 1));
+  $("#qtyPlus").onclick = () => setQuantity(Math.max(1, Number($("#pQty").value || 0) + 1));
+  $("#pQty").oninput = () => { if ($("#pQty").value !== "") setQuantity(Math.max(1, Math.floor(Number($("#pQty").value) || 1))); };
+  $("#paySel").onchange = () => { draft.payment = $("#paySel").value; };
+  $("#chkCharge").onchange = (e) => { $("#chargeBox").classList.toggle("hidden", !e.target.checked); paint(); };
+  $("#chLabel").oninput = paint; $("#chAmount").oninput = paint;
+  $("#clearOrder").onclick = () => { draft = { lines: [], payment: "Cash" }; renderOrder(); };
+  $("#saveOrder").onclick = () => saveOrder(false);
+  $("#savePrint").onclick = () => saveOrder(true);
+  $("#lines").onclick = (e) => { const i = e.target.dataset.rm; if (i !== undefined) { draft.lines.splice(Number(i), 1); paint(); } };
+  paint();
+}
+
+function setQuantity(value) {
+  const qty = Math.max(1, Math.floor(Number(value) || 1));
+  if ($("#pQty")) $("#pQty").value = qty;
+}
+
+function addLine() {
+  const p = products.find((x) => x.id === $("#pSel").value);
+  const qty = Math.floor(Number($("#pQty").value));
+  if (!p) return alert("Select a product.");
+  if (!(qty > 0)) return alert("Enter a quantity of 1 or more.");
+  draft.lines.push({ productId: p.id, sku: p.sku || "", name: p.name, pack: p.pack, qty, unitPrice: p.retail, lineTotal: qty * p.retail });
+  $("#pSel").value = ""; $("#pQty").value = 1; $("#pPrice").textContent = "0";
+  paint();
+}
+
+function totals() {
+  const subtotal = draft.lines.reduce((s, l) => s + l.lineTotal, 0);
+  const qty = draft.lines.reduce((s, l) => s + l.qty, 0);
+  const on = $("#chkCharge")?.checked;
+  const chargeAmount = on ? Number($("#chAmount").value) || 0 : 0;
+  const chargeLabel = on ? $("#chLabel").value.trim() : "";
+  return { subtotal, qty, chargeAmount, chargeLabel, grandTotal: subtotal + chargeAmount };
+}
+
+function paint() {
+  const t = totals();
+  $("#lines").innerHTML = draft.lines.length
+    ? `<table><thead><tr><th>#</th><th>SKU</th><th>Product</th><th>Pack</th><th class="r">Qty</th><th class="r">Unit price</th><th class="r">Subtotal</th><th></th></tr></thead><tbody>
+       ${draft.lines.map((l, i) => `<tr><td>${i + 1}</td><td>${esc(l.sku || "—")}</td><td>${esc(l.name)}</td><td>${esc(l.pack)}</td><td class="r">${l.qty}</td><td class="r">${money(l.unitPrice)}</td><td class="r">${money(l.lineTotal)}</td><td><button class="btn small danger" data-rm="${i}">Remove</button></td></tr>`).join("")}
+       </tbody></table>`
+    : `<p class="muted">No products added yet.</p>`;
+  $("#totals").innerHTML = `<table>
+    <tr><td>Total quantity</td><td class="r">${t.qty}</td></tr>
+    <tr><td>Subtotal</td><td class="r">${money(t.subtotal)}</td></tr>
+    ${t.chargeAmount ? `<tr><td>${esc(t.chargeLabel || "Charge / tax")}</td><td class="r">${money(t.chargeAmount)}</td></tr>` : ""}
+    <tr class="grand"><td>Grand total (PKR)</td><td class="r">${money(t.grandTotal)}</td></tr></table>`;
+}
+
+async function saveOrder(print) {
+  if (!draft.lines.length) return alert("Add at least one product before saving.");
+  if (draft.lines.some((l) => !Number.isInteger(l.qty) || l.qty < 1 || !Number.isFinite(l.unitPrice) || l.unitPrice < 0)) return alert("Check product quantities and prices.");
+  const t = totals();
+  if (!Number.isFinite(t.chargeAmount) || t.chargeAmount < 0) return alert("Enter a valid non-negative charge or tax amount.");
+  const saveButtons = [$("#saveOrder"), $("#savePrint")].filter(Boolean);
+  saveButtons.forEach((b) => { b.disabled = true; b.textContent = b.id === "savePrint" ? "Saving…" : "Saving…"; });
+  const linesSnapshot = draft.lines.map((l) => ({ ...l, lineTotal: l.qty * l.unitPrice }));
+  const day = ymd();
+  let order;
+  try {
+    const counterRef = doc(db, "counters", `so_${me.uid}`);
+    await runTransaction(db, async (tx) => {
+      const counterSnap = await tx.get(counterRef);
+      const next = (counterSnap.exists() ? Number(counterSnap.data().last) || 0 : 0) + 1;
+      const orderId = `${me.uid}_${String(next).padStart(6, "0")}`;
+      const orderRef = doc(db, "orders", orderId);
+      const loginTag = String(me.username || me.uid).toUpperCase();
+      const soNo = `${String(me.initial || "U").toUpperCase()}-${loginTag}-${String(next).padStart(3, "0")}`;
+      order = {
+        orderId, soNo, day, month: day.slice(0, 7), year: day.slice(0, 4),
+        createdBy: me.uid, createdByInitial: me.initial, createdByName: me.name,
+        payment: draft.payment, lines: linesSnapshot, totalQty: t.qty, subtotal: t.subtotal,
+        chargeLabel: t.chargeLabel, chargeAmount: t.chargeAmount, grandTotal: t.grandTotal,
+        createdAt: serverTimestamp(),
+      };
+      tx.set(counterRef, { last: next });
+      tx.set(orderRef, order);
+      return next;
+    });
+    const saved = { ...order, createdAt: new Date() };
+    draft = { lines: [], payment: "Cash" };
+    alert(`Saved ${order.soNo}.`);
+    renderOrder();
+    if (print) printOrder(saved);
+  } catch (err) {
+    alert("Could not save the order. No order was confirmed as saved. " + (err?.message || "Please try again."));
+  } finally {
+    saveButtons.forEach((b) => { b.disabled = false; b.textContent = b.id === "savePrint" ? "Save and print" : "Save SO"; });
+  }
+}
+
+// ---------- Printable Sales Order (no cost or profit) ----------
+function orderDocHtml(o) {
+  return `<div class="doc">
+    <div class="doc-head"><strong>AL AKHTARI GENERAL STORE</strong><div>SALES ORDER</div></div>
+    <div class="doc-meta">
+      <span><b>SO no.:</b> ${esc(o.soNo)}</span><span><b>Date:</b> ${dmy(o.day)}</span>
+      <span><b>Entered by:</b> ${esc(o.createdByInitial)} (${esc(o.createdByName)})</span>
+      <span><b>Payment:</b> ${esc(o.payment)}</span></div>
+    <table><thead><tr><th>#</th><th>SKU</th><th>Product</th><th>Pack / variant</th><th class="r">Qty</th><th class="r">Unit price</th><th class="r">Line total</th></tr></thead>
+    <tbody>${o.lines.map((l, i) => `<tr><td>${i + 1}</td><td>${esc(l.sku || "—")}</td><td>${esc(l.name)}</td><td>${esc(l.pack)}</td><td class="r">${l.qty}</td><td class="r">${money(l.unitPrice)}</td><td class="r">${money(l.lineTotal)}</td></tr>`).join("")}</tbody></table>
+    <table class="totals" style="margin-top:10px">
+      <tr><td>Total quantity</td><td class="r">${o.totalQty}</td></tr>
+      <tr><td>Subtotal</td><td class="r">${money(o.subtotal)}</td></tr>
+      ${o.chargeAmount ? `<tr><td>${esc(o.chargeLabel) || "Charge / tax"}</td><td class="r">${money(o.chargeAmount)}</td></tr>` : ""}
+      <tr class="grand"><td>Grand total (PKR)</td><td class="r">${money(o.grandTotal)}</td></tr></table></div>`;
+}
+function printOrder(o) { $("#print").innerHTML = orderDocHtml(o); window.print(); }
+
+// ---------- Sales Records ----------
+async function renderRecords() {
+  $("#view").innerHTML = `
+    <h1>Sales Records</h1>
+    <section class="card filters">
+      <label>Date<input type="date" id="rDate" value="${ymd()}"></label>
+      <label>Search SO number<input id="rSearch" placeholder="e.g. SO-0003"></label>
+    </section>
+    <section class="card tablewrap" id="rList"><p class="muted">Loading...</p></section>
+    <section class="card" id="rDetail"><p class="muted">Select an order to see its details.</p></section>`;
+  $("#rDate").onchange = loadRecords;
+  $("#rSearch").oninput = showRecords;
+  await loadRecords();
+}
+
+async function loadRecords() {
+  const cons = [where("day", "==", $("#rDate").value)];
+  if (!isReviewer()) cons.push(where("createdBy", "==", me.uid));   // Entry: own orders only
+  recordsCache = (await getDocs(query(collection(db, "orders"), ...cons))).docs.map((d) => ({ orderId: d.id, ...d.data() }))
+    .sort((a, b) => a.soNo.localeCompare(b.soNo));
+  showRecords();
+}
+
+function showRecords() {
+  const q = $("#rSearch").value.trim().toUpperCase();
+  const rows = recordsCache.filter((o) => !q || o.soNo.includes(q));
+  $("#rList").innerHTML = rows.length
+    ? `<table><thead><tr><th>SO no.</th><th>Entered by</th><th>Payment</th><th class="r">Total (PKR)</th><th></th></tr></thead><tbody>
+       ${rows.map((o) => `<tr><td>${esc(o.soNo)}</td><td>${esc(o.createdByInitial)} (${esc(o.createdByName)})</td><td>${esc(o.payment)}</td><td class="r">${money(o.grandTotal)}</td><td><button class="btn small" data-so="${esc(o.orderId || o.soNo)}">View</button></td></tr>`).join("")}
+       </tbody></table>
+       <p class="muted">${rows.length} order(s). Total: PKR ${money(rows.reduce((s, o) => s + o.grandTotal, 0))}</p>`
+    : `<p class="muted">No orders for this date.</p>`;
+  $("#rList").onclick = (e) => {
+    const so = e.target.dataset.so;
+    if (so) { const o = recordsCache.find((x) => (x.orderId || x.soNo) === so); $("#rDetail").innerHTML = orderDocHtml(o) + `<div class="actions"><button id="printSo" class="btn primary">Print SO</button></div>`; $("#printSo").onclick = () => printOrder(o); }
+  };
+}
+
+// ---------- Dashboard (Reviewer and Admin) ----------
+async function renderDashboard() {
+  $("#view").innerHTML = `<h1>Dashboard</h1>
+    <div class="cards" id="cards"><p class="muted">Loading...</p></div>
+
+    <section class="card dashboard-chart-card">
+      <div class="dashboard-section-head">
+        <div>
+          <h2>Sales &amp; Profit Trend</h2>
+          <p class="muted">Interactive daily chart — layout preview</p>
+        </div>
+        <div class="dashboard-toggle" aria-label="Chart metric">
+          <button class="btn small" type="button" disabled>Sales</button>
+          <button class="btn small" type="button" disabled>Profit</button>
+          <button class="btn small" type="button" disabled>Quantity</button>
+        </div>
+      </div>
+      <div class="chart-placeholder">
+        <div class="chart-placeholder-note">Chart interaction and real data will be added in the next step.</div>
+        <svg class="preview-chart" viewBox="0 0 640 220" role="img" aria-label="Sample chart layout, not real sales data">
+          <g class="chart-grid">
+            <line x1="44" y1="35" x2="620" y2="35"></line>
+            <line x1="44" y1="78" x2="620" y2="78"></line>
+            <line x1="44" y1="121" x2="620" y2="121"></line>
+            <line x1="44" y1="164" x2="620" y2="164"></line>
+          </g>
+          <g class="chart-bars">
+            <rect x="76" y="110" width="34" height="54" rx="5"></rect>
+            <rect x="151" y="78" width="34" height="86" rx="5"></rect>
+            <rect x="226" y="94" width="34" height="70" rx="5"></rect>
+            <rect x="301" y="48" width="34" height="116" rx="5"></rect>
+            <rect x="376" y="86" width="34" height="78" rx="5"></rect>
+            <rect x="451" y="62" width="34" height="102" rx="5"></rect>
+            <rect x="526" y="102" width="34" height="62" rx="5"></rect>
+          </g>
+          <g class="chart-labels">
+            <text x="93" y="190">Mon</text><text x="168" y="190">Tue</text>
+            <text x="243" y="190">Wed</text><text x="318" y="190">Thu</text>
+            <text x="393" y="190">Fri</text><text x="468" y="190">Sat</text>
+            <text x="543" y="190">Sun</text>
+          </g>
+        </svg>
+        <p class="chart-sample-disclaimer">Sample bars for layout only — not actual store figures.</p>
+      </div>
+    </section>
+
+    <section class="card dashboard-export-card">
+      <div class="dashboard-section-head">
+        <div>
+          <h2>Export to Excel</h2>
+          <p class="muted">Summary, item sales and order details</p>
+        </div>
+        <span class="preview-tag">Layout preview</span>
+      </div>
+      <div class="dashboard-export-controls">
+        <label>Period
+          <select disabled>
+            <option>Today</option>
+            <option>This month</option>
+            <option>This year</option>
+            <option>Custom date range</option>
+          </select>
+        </label>
+        <label>From
+          <input type="date" disabled>
+        </label>
+        <label>To
+          <input type="date" disabled>
+        </label>
+        <button class="btn primary" type="button" disabled>Export to Excel</button>
+      </div>
+      <p class="muted">Export controls are placeholders in this first layout preview.</p>
+    </section>
+
+    <section class="card"><h2>Top-selling products (this month)</h2><div id="top"></div></section>`;
+
+  const day = ymd(), month = day.slice(0, 7), year = day.slice(0, 4);
+  const load = async (field, value) =>
+    (await getDocs(query(collection(db, "orders"), where(field, "==", value)))).docs.map((d) => d.data());
+  const [dO, mO, yO] = await Promise.all([
+    load("day", day), load("month", month), load("year", year),
+  ]);
+  const sum = (rows, key) => rows.reduce((s, r) => s + (Number(r[key]) || 0), 0);
+  const stats = [
+    ["Today's sales", `PKR ${money(sum(dO, "grandTotal"))}`],
+    ["Orders today", dO.length],
+    ["Today's profit", "Coming next"],
+    ["Monthly sales", `PKR ${money(sum(mO, "grandTotal"))}`],
+    ["Monthly profit", "Coming next"],
+    ["Yearly sales", `PKR ${money(sum(yO, "grandTotal"))}`],
+    ["Yearly profit", "Coming next"],
+  ];
+  $("#cards").innerHTML = stats.map(([label, value]) =>
+    `<div class="stat"><span class="label">${label}</span><strong>${value}</strong></div>`
+  ).join("");
+
+  const qty = {};
+  mO.forEach((o) => (o.lines || []).forEach((line) => {
+    const key = `${line.name} (${line.pack})`;
+    qty[key] = (qty[key] || 0) + (Number(line.qty) || 0);
+  }));
+  const top = Object.entries(qty).sort((a, b) => b[1] - a[1]).slice(0, 5);
+  $("#top").innerHTML = top.length
+    ? `<table><thead><tr><th>Product</th><th class="r">Qty sold</th></tr></thead><tbody>${top.map(([name, value]) => `<tr><td>${esc(name)}</td><td class="r">${value}</td></tr>`).join("")}</tbody></table>`
+    : `<p class="muted">No sales this month yet.</p>`;
+}
+
+// ---------- Products (Reviewer sees cost and profit; Admin manages) ----------
+async function renderProducts() {
+  await loadCosts();
+  const all = (await getDocs(collection(db, "products"))).docs.map((d) => ({ id: d.id, ...d.data() }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const rows = all.map((p) => {
+    const cost = costs[p.id] ?? 0;
+    return `<tr class="${p.active === false ? "inactive" : ""}"><td>${esc(p.sku || "Missing")}</td><td>${esc(p.name)}</td><td>${esc(p.category)}</td><td>${esc(p.pack)}</td>
+      <td class="r">${money(p.retail)}</td><td class="r">${money(cost)}</td><td class="r">${money(p.retail - cost)}</td>
+      <td>${p.active === false ? "Inactive" : "Active"}</td>
+      ${isAdmin() ? `<td><button class="btn small" data-toggle="${esc(p.id)}">${p.active === false ? "Activate" : "Deactivate"}</button></td>` : ""}</tr>`;
+  }).join("");
+  $("#view").innerHTML = `
+    <h1>Products</h1>
+    ${isAdmin() ? `<section class="card"><h2>Add product</h2>
+      <div class="addrow">
+        <label class="grow">Product name<input id="nName" autocomplete="off"></label>
+        <label>Category<input id="nCat"></label>
+        <label>Pack / variant<input id="nPack"></label>
+        <label>Retail price (PKR)<input id="nRetail" type="number" min="0" step="0.01"></label>
+        <label>Cost price (PKR)<input id="nCost" type="number" min="0" step="0.01"></label>
+        <button id="addProduct" class="btn primary" type="button">Add product</button>
+      </div>
+      <div class="import-tools">
+        <button id="importToggle" class="btn" type="button">Import Products (CSV / Excel)</button>
+        <button id="skuBackfill" class="btn" type="button">Assign SKUs to existing products</button>
+        <button id="sampleCsv" class="btn" type="button">Download sample CSV</button>
+      </div>
+      <section id="importPanel" class="import-panel hidden">
+        <label>Choose CSV or Excel file<input id="productFile" type="file" accept=".csv,.xlsx,.xls"></label>
+        <p class="muted">Required columns: Product name, Retail price. Optional: Category, Pack / variant, Cost price. Existing products are not overwritten.</p>
+        <div id="importPreview"></div>
+        <div class="actions"><button id="confirmImport" class="btn primary" type="button" disabled>Import valid products</button></div>
+      </section>
+      ${all.length ? "" : `<button id="seed" class="btn" type="button">Load the 12 products from the workbook</button>`}
+    </section>` : ""}
+    <section class="card tablewrap" id="pList"><table>
+      <thead><tr><th>SKU</th><th>Product</th><th>Category</th><th>Pack / variant</th><th class="r">Retail (PKR)</th><th class="r">Cost (PKR)</th><th class="r">Profit (PKR)</th><th>Status</th>${isAdmin() ? "<th></th>" : ""}</tr></thead>
+      <tbody>${rows}</tbody></table></section>`;
+
+  if (isAdmin()) {
+    $("#addProduct").onclick = addProduct;
+    $("#seed")?.addEventListener("click", seedCatalogue);
+    $("#importToggle").onclick = () => $("#importPanel").classList.toggle("hidden");
+    $("#productFile").onchange = previewProductImport;
+    $("#confirmImport").onclick = importProducts;
+    $("#sampleCsv").onclick = downloadSampleCsv;
+    $("#skuBackfill").onclick = backfillSkus;
+    $("#pList").onclick = async (e) => {
+      const id = e.target.dataset.toggle;
+      if (!id) return;
+      const p = all.find((x) => x.id === id);
+      await updateDoc(doc(db, "products", id), { active: p.active === false });
+      await loadCatalogue(); renderProducts();
+    };
+  }
+}
+
+async function nextSku(tx) {
+  const ref = doc(db, "counters", "skuSequence");
+  const snap = await tx.get(ref);
+  const next = (snap.exists() ? Number(snap.data().last) || 0 : 0) + 1;
+  tx.set(ref, { last: next });
+  return `AGS-${String(next).padStart(6, "0")}`;
+}
+
+async function addProduct() {
+  const name = $("#nName").value.trim(), category = $("#nCat").value.trim(), pack = $("#nPack").value.trim();
+  const retail = Number($("#nRetail").value), cost = Number($("#nCost").value);
+  if (!name || $("#nRetail").value === "" || !Number.isFinite(retail) || retail < 0 || $("#nCost").value === "" || !Number.isFinite(cost) || cost < 0) return alert("Enter a product name and valid non-negative retail and cost prices.");
+  const id = `P${crypto.randomUUID().replaceAll("-", "")}`;
+  try {
+    await runTransaction(db, async (tx) => {
+      const sku = await nextSku(tx);
+      tx.set(doc(db, "products", id), { sku, name, category, pack, retail, active: true });
+      tx.set(doc(db, "productCosts", id), { cost });
+    });
+    await loadCatalogue(); renderProducts();
+  } catch (err) { alert("Product could not be added: " + err.message); }
+}
+
+async function seedCatalogue() {
+  if (!confirm("Load the 12 products from the workbook? Existing products will not be overwritten.")) return;
+  try {
+    const existing = (await getDocs(collection(db, "products"))).docs.map((d) => d.data());
+    const seen = new Set(existing.map((p) => `${String(p.name).toLowerCase().trim()}|${String(p.pack || "").toLowerCase().trim()}`));
+    const newRows = WORKBOOK.filter(([name, , pack]) => !seen.has(`${name.toLowerCase().trim()}|${pack.toLowerCase().trim()}`));
+    if (!newRows.length) return alert("All workbook products already exist.");
+    await createImportedProducts(newRows.map(([name, category, pack, retail, cost]) => ({ name, category, pack, retail, cost })));
+    await loadCatalogue(); renderProducts(); alert(`Loaded ${newRows.length} new products.`);
+  } catch (err) { alert("Catalogue could not be loaded: " + err.message); }
+}
+
+function normalizeHeader(v) { return String(v || "").trim().toLowerCase().replace(/[_-]+/g, " ").replace(/\s+/g, " "); }
+function mapImportRow(row) {
+  const o = {};
+  Object.entries(row).forEach(([k, v]) => { const key = normalizeHeader(k); if (["product", "product name", "name", "item"].includes(key)) o.name = String(v ?? "").trim();
+    else if (["category", "type"].includes(key)) o.category = String(v ?? "").trim();
+    else if (["pack", "variant", "pack variant", "pack / variant", "size"].includes(key)) o.pack = String(v ?? "").trim();
+    else if (["retail", "retail price", "price", "selling price"].includes(key)) o.retail = v;
+    else if (["cost", "cost price", "purchase price"].includes(key)) o.cost = v; });
+  o.retail = o.retail === "" || o.retail == null ? NaN : Number(o.retail);
+  o.cost = o.cost === "" || o.cost == null ? 0 : Number(o.cost);
+  return o;
+}
+function parseCsv(text) {
+  const rows = []; let row = [], field = "", quoted = false;
+  for (let i = 0; i < text.length; i++) { const c = text[i];
+    if (c === '"' && quoted && text[i + 1] === '"') { field += '"'; i++; }
+    else if (c === '"') quoted = !quoted;
+    else if (c === "," && !quoted) { row.push(field); field = ""; }
+    else if ((c === "\n" || c === "\r") && !quoted) { if (c === "\r" && text[i + 1] === "\n") i++; row.push(field); if (row.some((x) => String(x).trim())) rows.push(row); row = []; field = ""; }
+    else field += c;
+  }
+  row.push(field); if (row.some((x) => String(x).trim())) rows.push(row);
+  if (!rows.length) return [];
+  const headers = rows.shift().map((h) => String(h).replace(/^\uFEFF/, "").trim());
+  return rows.map((r) => Object.fromEntries(headers.map((h, i) => [h, r[i] ?? ""])));
+}
+async function ensureExcelReader() {
+  if (window.XLSX) return;
+  await new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = "https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js";
+    script.onload = resolve;
+    script.onerror = () => reject(new Error("Could not load the Excel reader. Use CSV or check your internet connection."));
+    document.head.appendChild(script);
+  });
+}
+async function previewProductImport() {
+  importPreview = []; $("#importPreview").innerHTML = ""; $("#confirmImport").disabled = true;
+  const file = $("#productFile").files[0]; if (!file) return;
+  try {
+    let rows;
+    if (/\.csv$/i.test(file.name)) rows = parseCsv(await file.text());
+    else {
+      await ensureExcelReader();
+      const wb = XLSX.read(await file.arrayBuffer(), { type: "array" });
+      rows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { defval: "" });
+    }
+    const existing = (await getDocs(collection(db, "products"))).docs.map((d) => d.data());
+    const keys = new Set(existing.map((p) => `${String(p.name).toLowerCase().trim()}|${String(p.pack || "").toLowerCase().trim()}`));
+    importPreview = rows.map((r, i) => { const p = mapImportRow(r); const errs = [];
+      if (!p.name) errs.push("Missing product name"); if (!Number.isFinite(p.retail) || p.retail < 0) errs.push("Invalid retail price");
+      if (!Number.isFinite(p.cost) || p.cost < 0) errs.push("Invalid cost price");
+      const key = `${(p.name || "").toLowerCase().trim()}|${(p.pack || "").toLowerCase().trim()}`;
+      if (keys.has(key)) errs.push("Possible duplicate (name + pack)"); else keys.add(key);
+      return { ...p, row: i + 2, errors: errs, valid: errs.length === 0 }; });
+    const good = importPreview.filter((r) => r.valid).length;
+    $("#importPreview").innerHTML = `<p><strong>${good}</strong> valid · <strong>${importPreview.length - good}</strong> skipped / invalid</p><div class="tablewrap"><table><thead><tr><th>Row</th><th>Product</th><th>Pack</th><th>Retail</th><th>Cost</th><th>Validation</th></tr></thead><tbody>${importPreview.slice(0, 100).map((r) => `<tr class="${r.valid ? "" : "import-invalid"}"><td>${r.row}</td><td>${esc(r.name)}</td><td>${esc(r.pack)}</td><td>${Number.isFinite(r.retail) ? money(r.retail) : "—"}</td><td>${Number.isFinite(r.cost) ? money(r.cost) : "—"}</td><td>${r.valid ? "Ready" : esc(r.errors.join("; "))}</td></tr>`).join("")}</tbody></table></div>${importPreview.length > 100 ? `<p class="muted">Preview limited to first 100 rows.</p>` : ""}`;
+    $("#confirmImport").disabled = good === 0 || good > 249;
+    if (good > 249) $("#importPreview").insertAdjacentHTML("beforeend", `<p class="error">Please import no more than 249 products per batch.</p>`);
+  } catch (err) { $("#importPreview").innerHTML = `<p class="error">${esc(err.message)}</p>`; }
+}
+async function createImportedProducts(rows) {
+  if (!rows.length) return 0;
+  if (rows.length > 249) throw new Error("Import batches are limited to 249 products to stay within Firestore transaction limits.");
+  await runTransaction(db, async (tx) => {
+    const counterRef = doc(db, "counters", "skuSequence");
+    const counterSnap = await tx.get(counterRef);
+    let next = (counterSnap.exists() ? Number(counterSnap.data().last) || 0 : 0);
+    rows.forEach((p) => {
+      next++;
+      const id = `P${crypto.randomUUID().replaceAll("-", "")}`;
+      tx.set(doc(db, "products", id), { sku: `AGS-${String(next).padStart(6, "0")}`, name: p.name, category: p.category || "", pack: p.pack || "", retail: Number(p.retail), active: true });
+      tx.set(doc(db, "productCosts", id), { cost: Number(p.cost || 0) });
+    });
+    tx.set(counterRef, { last: next });
+  });
+  return rows.length;
+}
+async function importProducts() {
+  const rows = importPreview.filter((r) => r.valid).map(({ name, category, pack, retail, cost }) => ({ name, category, pack, retail, cost }));
+  if (!rows.length) return;
+  const button = $("#confirmImport"); button.disabled = true; button.textContent = "Importing…";
+  try { const n = await createImportedProducts(rows); importPreview = []; await loadCatalogue(); renderProducts(); alert(`Imported ${n} products. Existing products were not changed.`); }
+  catch (err) { alert("Import failed: " + err.message); button.disabled = false; button.textContent = "Import valid products"; }
+}
+function downloadSampleCsv() {
+  const csv = "Product name,Category,Pack / variant,Retail price,Cost price\nExample Tea,Groceries,250 g,500,420\n";
+  const blob = new Blob([csv], { type: "text/csv;charset=utf-8" }); const url = URL.createObjectURL(blob);
+  const a = document.createElement("a"); a.href = url; a.download = "product-import-template.csv"; a.click(); URL.revokeObjectURL(url);
+}
+async function backfillSkus() {
+  if (!confirm("Assign permanent SKUs to existing products that do not have one? Existing SKUs will not change.")) return;
+  try {
+    const snaps = await getDocs(collection(db, "products"));
+    const existingProducts = snaps.docs.map((d) => ({ id: d.id, ...d.data() }));
+    const missing = snaps.docs.filter((d) => !d.data().sku);
+    const highestExistingSku = existingProducts.reduce((max, p) => {
+      const match = /^AGS-(\d+)$/.exec(String(p.sku || ""));
+      return match ? Math.max(max, Number(match[1])) : max;
+    }, 0);
+    let assigned = 0;
+    if (!missing.length) {
+      await runTransaction(db, async (tx) => {
+        const counterRef = doc(db, "counters", "skuSequence");
+        const cs = await tx.get(counterRef);
+        const current = cs.exists() ? Number(cs.data().last) || 0 : 0;
+        if (highestExistingSku > current) tx.set(counterRef, { last: highestExistingSku });
+      });
+      return alert("All products already have SKUs. The sequence is synchronized.");
+    }
+    for (let offset = 0; offset < missing.length; offset += 400) {
+      const batch = missing.slice(offset, offset + 400);
+      assigned += await runTransaction(db, async (tx) => {
+        const counterRef = doc(db, "counters", "skuSequence");
+        const refs = batch.map((d) => doc(db, "products", d.id));
+        const [counterSnap, ...productSnaps] = await Promise.all([tx.get(counterRef), ...refs.map((ref) => tx.get(ref))]);
+        let next = Math.max(counterSnap.exists() ? Number(counterSnap.data().last) || 0 : 0, highestExistingSku);
+        let count = 0;
+        productSnaps.forEach((snap, i) => {
+          if (snap.exists() && !snap.data().sku) {
+            next++; count++;
+            tx.update(refs[i], { sku: `AGS-${String(next).padStart(6, "0")}` });
+          }
+        });
+        if (count) tx.set(counterRef, { last: next });
+        return count;
+      });
+    }
+    await loadCatalogue(); renderProducts();
+    alert(`Assigned SKUs to ${assigned} products. Existing SKUs were not changed.`);
+  } catch (err) { alert("SKU assignment failed: " + err.message); }
+}
+
+// ---------- User Management (Admin only) ----------
+const userStatus = (u) => {
+  const until = u.blockedUntil?.toDate();
+  if (u.active !== true) return "Removed";
+  if (until && until > new Date()) return `Blocked until ${until.toLocaleDateString("en-GB")}`;
+  return "Active";
+};
+
+async function renderUsers() {
+  const users = (await getDocs(collection(db, "users"))).docs.map((d) => ({ uid: d.id, ...d.data() }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const rows = users.map((u) => `<tr>
+      <td>${esc(u.name)}</td><td>${esc(u.username)}</td><td>${esc(u.initial)}</td>
+      <td><select data-role="${esc(u.uid)}">${["entry", "reviewer", "admin"].map((r) => `<option value="${r}" ${u.role === r ? "selected" : ""}>${r}</option>`).join("")}</select></td>
+      <td>${userStatus(u)}</td>
+      <td><input type="number" min="1" value="1" id="days-${esc(u.uid)}" style="width:70px;display:inline-block"> days
+        <button class="btn small" data-block="${esc(u.uid)}">Block</button>
+        <button class="btn small" data-unblock="${esc(u.uid)}">Unblock</button>
+        <button class="btn small danger" data-remove="${esc(u.uid)}">Remove</button></td></tr>`).join("");
+  $("#view").innerHTML = `
+    <h1>User Management</h1>
+    <section class="card"><h2>Add staff member</h2>
+      <p class="muted">First create the login in Firebase Console > Authentication > Add user, using email username@${EMAIL_DOMAIN}. Then paste that user's UID here.</p>
+      <div class="addrow">
+        <label class="grow">User UID<input id="uUid"></label>
+        <label>Username (login)<input id="uName"></label>
+        <label>Full name<input id="uFull"></label>
+        <label>Initial<input id="uInit" maxlength="2"></label>
+        <label>Role<select id="uRole"><option value="entry">Entry</option><option value="reviewer">Reviewer</option><option value="admin">Admin</option></select></label>
+        <button id="addUser" class="btn primary">Save user</button>
+      </div></section>
+    <section class="card tablewrap" id="uList"><table>
+      <thead><tr><th>Name</th><th>Username</th><th>Initial</th><th>Role</th><th>Status</th><th>Actions</th></tr></thead>
+      <tbody>${rows}</tbody></table></section>`;
+
+  $("#addUser").onclick = async () => {
+    const uid = $("#uUid").value.trim(), username = $("#uName").value.trim().toLowerCase();
+    const name = $("#uFull").value.trim(), initial = $("#uInit").value.trim().toUpperCase();
+    if (!uid || !username || !name || !initial) return alert("Fill in UID, username, full name and initial.");
+    await setDoc(doc(db, "users", uid), { username, name, initial, role: $("#uRole").value, active: true, blockedUntil: null });
+    renderUsers();
+  };
+  $("#uList").onchange = async (e) => {
+    const uid = e.target.dataset.role;
+    if (!uid) return;
+    await updateDoc(doc(db, "users", uid), { role: e.target.value });
+    renderUsers();
+  };
+  $("#uList").onclick = async (e) => {
+    const t = e.target.dataset;
+    if (t.block) {
+      const days = Number($(`#days-${t.block}`).value);
+      if (!(days > 0)) return alert("Enter the number of days.");
+      await updateDoc(doc(db, "users", t.block), { blockedUntil: Timestamp.fromDate(new Date(Date.now() + days * 86400000)) });
+    } else if (t.unblock) {
+      await updateDoc(doc(db, "users", t.unblock), { blockedUntil: null });
+    } else if (t.remove) {
+      if (t.remove === me.uid) return alert("You cannot remove your own account.");
+      if (!confirm("Remove this user's access? Their past orders are kept.")) return;
+      await updateDoc(doc(db, "users", t.remove), { active: false });
+    } else return;
+    renderUsers();
+  };
+}
