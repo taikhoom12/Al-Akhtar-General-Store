@@ -458,20 +458,20 @@ async function dashboardExport() {
     ["Total sales (PKR)", totals.sales],
     ["Subtotal before charges/tax (PKR)", totals.subtotal],
     ["Known cost (PKR)", totals.cost],
-    ["Known profit (PKR)", totals.profit],
+    ["Estimated Profit (PKR)", totals.profit],
     ["Profit margin on subtotal (%)", totals.subtotal ? totals.profit / totals.subtotal * 100 : 0],
     ["Orders", totals.orders],
     ["Total quantity", totals.qty],
     ["Lines missing cost", totals.missingCostLines],
     ["Quantity with missing cost", totals.missingCostQty],
-    ["Profit note", "Profit is (unit price − current product cost) × quantity. Charges and tax are excluded. Asterisk/known profit indicates missing costs; past profit changes when current product cost changes."],
+    ["Profit note", "Profit is (unit price − current product cost) × quantity. Charges and tax are excluded. Asterisk/Estimated Profit indicates missing costs; past profit changes when current product cost changes."],
   ];
   const items = [
-    ["SKU", "Product", "Pack / variant", "Qty sold", "Sales (PKR)", "Known cost (PKR)", "Known profit (PKR)", "Margin on sales (%)", "Lines missing cost", "Qty missing cost"],
+    ["SKU", "Product", "Pack / variant", "Qty sold", "Sales (PKR)", "Known cost (PKR)", "Estimated Profit (PKR)", "Margin on sales (%)", "Lines missing cost", "Qty missing cost"],
     ...itemRows.map((x) => [x.sku, x.name, x.pack, x.qty, x.sales, x.cost, x.profit, x.sales ? x.profit / x.sales * 100 : 0, x.missingCostLines, x.missingCostQty]),
   ];
   const orders = [
-    ["SO number", "Date", "Entered by", "Payment", "Qty", "Subtotal (PKR)", "Charges / tax (PKR)", "Total (PKR)", "Known cost (PKR)", "Known profit (PKR)", "Lines missing cost", "Qty missing cost"],
+    ["SO number", "Date", "Entered by", "Payment", "Qty", "Subtotal (PKR)", "Charges / tax (PKR)", "Total (PKR)", "Known cost (PKR)", "Estimated Profit (PKR)", "Lines missing cost", "Qty missing cost"],
     ...rows.map((o) => {
       const p = dashboardOrderProfit(o);
       return [o.soNo || "", o.day || "", `${o.createdByInitial || ""} (${o.createdByName || ""})`, o.payment || "", p.qty || Number(o.totalQty) || 0, Number(o.subtotal) || 0, Number(o.chargeAmount) || 0, Number(o.grandTotal) || 0, p.costTotal, p.profit, p.missingCostLines, p.missingCostQty];
@@ -555,7 +555,7 @@ function dashboardShowSelectedDay() {
   $("#dashSelected").innerHTML = `<div class="dash-selected-head"><strong>${dmy(row.day)}</strong><span>${row.orders} order(s)</span></div>
     <div class="dash-selected-stats">
       <div><span>Sales</span><strong>PKR ${money(row.sales)}</strong></div>
-      <div><span>Known profit</span><strong>PKR ${money(row.profit)}${row.missingCostLines ? " *" : ""}</strong></div>
+      <div><span>Estimated Profit</span><strong>PKR ${money(row.profit)}${row.missingCostLines ? " *" : ""}</strong></div>
       <div><span>Quantity</span><strong>${money(row.qty)}</strong></div>
     </div>
     ${row.missingCostLines ? `<p class="dash-warning">* ${row.missingCostLines} line(s), ${row.missingCostQty} unit(s) have no product cost. Profit shown is partial.</p>` : ""}`;
@@ -609,11 +609,11 @@ async function renderDashboard() {
     const stats = [
       ["Today's sales", `PKR ${money(t.sales)}`],
       ["Orders today", t.orders],
-      ["Today's known profit", dashboardProfitText(t.profit, t.missingCostLines)],
+      ["Today's Estimated Profit", dashboardProfitText(t.profit, t.missingCostLines)],
       ["Monthly sales", `PKR ${money(m.sales)}`],
-      ["Monthly known profit", dashboardProfitText(m.profit, m.missingCostLines)],
+      ["Monthly Estimated Profit", dashboardProfitText(m.profit, m.missingCostLines)],
       ["Yearly sales", `PKR ${money(y.sales)}`],
-      ["Yearly known profit", dashboardProfitText(y.profit, y.missingCostLines)],
+      ["Yearly Estimated Profit", dashboardProfitText(y.profit, y.missingCostLines)],
     ];
     $("#cards").innerHTML = stats.map(([label, value]) => `<div class="stat"><span class="label">${label}</span><strong>${value}</strong></div>`).join("");
     const allMissing = dashboardOrders.reduce((sum, o) => sum + dashboardOrderProfit(o).missingCostLines, 0);
