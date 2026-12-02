@@ -553,7 +553,7 @@ function dashboardShowSelectedDay() {
   $("#dashSelected").innerHTML = `<div class="dash-selected-head"><strong>${dmy(row.day)}</strong><span>${row.orders} order(s)</span></div>
     <div class="dash-selected-stats">
       <div><span>Sales</span><strong>PKR ${money(row.sales)}</strong></div>
-      <div><span>Known profit</span><strong>PKR ${money(row.profit)}${row.missingCostLines ? " *" : ""}</strong></div>
+      <div><span>Estimated profit</span><strong>PKR ${money(row.profit)}${row.missingCostLines ? " *" : ""}</strong></div>
       <div><span>Quantity</span><strong>${money(row.qty)}</strong></div>
     </div>
     ${row.missingCostLines ? `<p class="dash-warning">* ${row.missingCostLines} line(s), ${row.missingCostQty} unit(s) have no product cost. Profit shown is partial.</p>` : ""}`;
@@ -607,11 +607,11 @@ async function renderDashboard() {
     const stats = [
       ["Today's sales", `PKR ${money(t.sales)}`],
       ["Orders today", t.orders],
-      ["Today's known profit", dashboardProfitText(t.profit, t.missingCostLines)],
+      ["Today's Estimated profit", dashboardProfitText(t.profit, t.missingCostLines)],
       ["Monthly sales", `PKR ${money(m.sales)}`],
-      ["Monthly known profit", dashboardProfitText(m.profit, m.missingCostLines)],
+      ["Monthly Estimated profit", dashboardProfitText(m.profit, m.missingCostLines)],
       ["Yearly sales", `PKR ${money(y.sales)}`],
-      ["Yearly known profit", dashboardProfitText(y.profit, y.missingCostLines)],
+      ["Yearly Estimated profit", dashboardProfitText(y.profit, y.missingCostLines)],
     ];
     $("#cards").innerHTML = stats.map(([label, value]) => `<div class="stat"><span class="label">${label}</span><strong>${value}</strong></div>`).join("");
     const allMissing = dashboardOrders.reduce((sum, o) => sum + dashboardOrderProfit(o).missingCostLines, 0);
